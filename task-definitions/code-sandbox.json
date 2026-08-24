@@ -1,0 +1,63 @@
+{
+  "comment": "Task 3 — CodeAgent Sandbox. Replace ACCOUNT_ID and REGION before registering.",
+  "family": "ai-agent-code-sandbox",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-code-sandbox",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "code-sandbox",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/ai-agents:latest",
+      "portMappings": [
+        {
+          "containerPort": 8002,
+          "protocol": "tcp",
+          "name": "code-sandbox-8002"
+        }
+      ],
+      "command": [
+        "uvicorn", "code_sandbox:app", "--host", "0.0.0.0", "--port", "8002"
+      ],
+      "environment": [
+        { "name": "OPENAI_MODEL", "value": "gpt-4o" },
+        { "name": "MPLCONFIGDIR", "value": "/tmp" },
+        { "name": "MPLBACKEND",   "value": "Agg" }
+      ],
+      "secrets": [
+        {
+          "name": "OPENAI_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:/ai-agents/openai-api-key"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ai-agents/code-sandbox",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -f http://localhost:8002/health || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "essential": true,
+      "readonlyRootFilesystem": true,
+      "linuxParameters": {
+        "tmpfs": [
+          {
+            "containerPath": "/tmp",
+            "size": 512,
+            "mountOptions": ["noexec", "nosuid"]
+          }
+        ]
+      }
+    }
+  ]
+}

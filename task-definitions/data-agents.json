@@ -1,0 +1,59 @@
+{
+  "comment": "Task 2 — Data Agents (WebSearchAgent + FinancialAgent). Replace ACCOUNT_ID and REGION before registering.",
+  "family": "ai-agent-data",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "512",
+  "memory": "1024",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-data",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "data-agents",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/ai-agents:latest",
+      "portMappings": [
+        {
+          "containerPort": 8001,
+          "protocol": "tcp",
+          "name": "data-agents-8001"
+        }
+      ],
+      "command": [
+        "uvicorn", "data_agents:app", "--host", "0.0.0.0", "--port", "8001"
+      ],
+      "environment": [
+        { "name": "OPENAI_MODEL", "value": "gpt-4o" }
+      ],
+      "secrets": [
+        {
+          "name": "OPENAI_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:/ai-agents/openai-api-key"
+        },
+        {
+          "name": "TAVILY_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:/ai-agents/tavily-api-key"
+        },
+        {
+          "name": "ALPHAVANTAGE_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:/ai-agents/alphavantage-api-key"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ai-agents/data-agents",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -f http://localhost:8001/health || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "essential": true
+    }
+  ]
+}

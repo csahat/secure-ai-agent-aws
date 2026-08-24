@@ -1,0 +1,16 @@
+# Pinned for reproducibility. Verified on Python 3.10.
+langchain-core==1.2.18
+langchain-openai==1.1.11
+langchain-community==0.4.1
+langchain-experimental==0.4.1
+langgraph==1.0.10
+python-dotenv==1.2.2
+pydantic==2.12.5
+tavily-python==0.7.23
+alpha_vantage==3.0.0
+fastapi==0.135.1
+uvicorn[standard]==0.41.0
+httpx==0.28.1
+
+# Used only by the code sandbox container for chart rendering.
+matplotlib==3.10.9

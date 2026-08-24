@@ -1,0 +1,53 @@
+{
+  "comment": "Task 1 — API + Orchestrator. Replace ACCOUNT_ID and REGION before registering.",
+  "family": "ai-agent-orchestrator",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": ["FARGATE"],
+  "cpu": "1024",
+  "memory": "2048",
+  "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-orchestrator",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "containerDefinitions": [
+    {
+      "name": "orchestrator",
+      "image": "ACCOUNT_ID.dkr.ecr.REGION.amazonaws.com/ai-agents:latest",
+      "portMappings": [
+        {
+          "containerPort": 8000,
+          "protocol": "tcp",
+          "name": "orchestrator-8000"
+        }
+      ],
+      "command": [
+        "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"
+      ],
+      "environment": [
+        { "name": "OPENAI_MODEL",     "value": "gpt-4o" },
+        { "name": "DATA_AGENTS_URL",  "value": "http://data-agents:8001" },
+        { "name": "CODE_AGENT_URL",   "value": "http://code-sandbox:8002" }
+      ],
+      "secrets": [
+        {
+          "name": "OPENAI_API_KEY",
+          "valueFrom": "arn:aws:secretsmanager:REGION:ACCOUNT_ID:secret:/ai-agents/openai-api-key"
+        }
+      ],
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ai-agents/orchestrator",
+          "awslogs-region": "REGION",
+          "awslogs-stream-prefix": "ecs"
+        }
+      },
+      "healthCheck": {
+        "command": ["CMD-SHELL", "curl -f http://localhost:8000/health || exit 1"],
+        "interval": 30,
+        "timeout": 5,
+        "retries": 3,
+        "startPeriod": 30
+      },
+      "essential": true
+    }
+  ]
+}

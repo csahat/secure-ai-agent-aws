@@ -1,0 +1,2 @@
+# Dependencies for deploy.py / pause.py only — not installed in the container image.
+boto3==1.42.66
