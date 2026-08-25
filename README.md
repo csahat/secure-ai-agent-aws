@@ -341,13 +341,6 @@ and is kept honest deliberately.
 
 ---
 
-## Contact
-
-**Christianto Kurniawan** — Singapore (UTC+8)
-
-- LinkedIn: [linkedin.com/in/csahat](https://www.linkedin.com/in/csahat)
-- Email: [csahat@gmail.com](mailto:csahat@gmail.com)
-- Languages: English, Bahasa Indonesia (native)
 
 Questions about the design decisions here are welcome — particularly the ones about what was
 deliberately not built.
