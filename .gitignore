@@ -11,3 +11,7 @@ __pycache__/
 # OS
 .DS_Store
 Thumbs.db
+
+# Private working notes and agent workspace — kept in the lab repo only
+notes/
+qwen/
