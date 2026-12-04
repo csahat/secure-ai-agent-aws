@@ -6,7 +6,7 @@
   "cpu": "1024",
   "memory": "2048",
   "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-orchestrator",
-  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-orchestrator-exec",
   "containerDefinitions": [
     {
       "name": "orchestrator",

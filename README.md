@@ -132,23 +132,25 @@ just cost you have not noticed yet.
 ```mermaid
 flowchart TB
   User -->|HTTPS| ALB[Application Load Balancer]
-  ALB --> Orch["<b>Task 1 — Orchestrator</b><br/>FastAPI + LangGraph Supervisor<br/>role: ai-agent-orchestrator<br/>secret: OPENAI_API_KEY"]
-  Orch -->|Service Connect| Data["<b>Task 2 — Data Agents</b><br/>WebSearch + Financial<br/>role: ai-agent-data<br/>secrets: TAVILY, ALPHAVANTAGE"]
-  Orch -->|Service Connect| Sandbox["<b>Task 3 — Code Sandbox</b><br/>Python REPL<br/>role: ai-agent-code-sandbox<br/>read-only FS + tmpfs"]
+  ALB --> Orch["<b>Task 1 — Orchestrator</b><br/>FastAPI + LangGraph Supervisor<br/>role: ai-agent-orchestrator<br/>exec role: ai-agent-orchestrator-exec<br/>secret: OPENAI_API_KEY"]
+  Orch -->|Service Connect| Data["<b>Task 2 — Data Agents</b><br/>WebSearch + Financial<br/>role: ai-agent-data<br/>exec role: ai-agent-data-exec<br/>secrets: OPENAI, TAVILY, ALPHAVANTAGE"]
+  Orch -->|Service Connect| Sandbox["<b>Task 3 — Code Sandbox</b><br/>Python REPL<br/>role: ai-agent-code-sandbox<br/>exec role: ai-agent-code-sandbox-exec<br/>secret: OPENAI_API_KEY<br/>read-only FS + tmpfs"]
 ```
 
 Three ECS Fargate services in private subnets, each with its own IAM task role, each receiving
-only the secrets its trust class requires. Secrets are injected by the ECS execution role from
-Secrets Manager at container start — they are never in the image, the repository, or an
-environment file. AWS API traffic (Secrets Manager, ECR, CloudWatch) stays inside the VPC via
+only the secrets its trust class requires. Secrets are injected from Secrets Manager at container
+start by each task's **own** ECS execution role, which IAM allows to read only that task's
+secrets — they are never in the image, the repository, or an environment file. All six roles
+are capped by permissions boundaries and can be assumed only by this account's ECS tasks. AWS API traffic (Secrets Manager, ECR, CloudWatch) stays inside the VPC via
 interface endpoints.
 
 **Stack:** LangGraph · FastAPI · ECS Fargate · ECR · IAM · Secrets Manager · ALB · VPC
 interface endpoints · CloudWatch Logs · boto3
 
 Provisioning is one script — [`deploy.py`](deploy.py) builds the VPC, subnets, NAT, security
-groups, endpoints, IAM roles, secrets, ECR repository, cluster, ALB, and all three services,
-idempotently.
+groups, endpoints, IAM roles and boundaries, secrets, ECR repository, cluster, ALB, and all three
+services, idempotently — and then proves the IAM isolation with the IAM policy simulator before
+it reports success.
 
 ---
 
@@ -160,11 +162,15 @@ Status is stated per boundary. "Designed" means written down and not built.
 |---|---|---|
 | One IAM task role per ECS task | **Built** | Containers cannot share AWS credentials |
 | Per-task secret injection from Secrets Manager | **Built** | The sandbox never receives Tavily or Alpha Vantage keys |
+| One ECS execution role per task | **Built** | IAM, not the task definition, decides which secrets a task can fetch |
+| Empty task-role policies | **Built** | No service calls AWS, so no task role can do anything in AWS — including the sandbox's |
+| IAM permission boundaries on all six roles | **Built** | A ceiling that survives an over-granted policy |
+| Trust policies limited to this account's ECS tasks | **Built** | `aws:SourceAccount` + `aws:SourceArn` — no confused deputy |
+| IAM isolation verified on every deploy | **Built** | 138 structural and policy-simulator checks; `deploy.py --verify-only` |
 | Private subnets + per-task security groups | **Built** | No public ingress to either agent service |
 | Read-only root filesystem + `noexec` tmpfs on the sandbox | **Built** | Generated code cannot persist to disk |
 | VPC interface endpoints for AWS APIs | **Built** | Secret and image traffic never leaves the VPC |
 | Sandbox holds an OpenAI key and HTTPS egress | **Known risk** | See below |
-| IAM permission boundaries on task roles | **Designed** | A ceiling that survives an over-granted policy |
 | HMAC-signed inter-agent messages | **Designed** | Routing decisions cannot be forged |
 | JIT STS credentials, 15-minute elevation | **Designed** | Privilege stops being ambient |
 | GuardDuty, WAF, secret rotation | **Designed** | Account-layer detection |
@@ -178,6 +184,9 @@ Allowing egress only to `api.openai.com` looks like isolation and is not. It lea
 encrypted, high-bandwidth, entirely trusted-looking channel open to a process whose whole
 purpose is executing model-generated Python. Code that can reach that endpoint can send
 anything it can read to it, including the key it used to get there.
+
+Phase 1 narrowed this without closing it: the sandbox's *AWS* credentials are now worthless
+(its task role has no permissions and a boundary that allows nothing), but its OpenAI key is not.
 
 **The fix, not yet built:** move every LLM call into the orchestrator. The sandbox receives a
 code string and returns a result — no model access, no credentials, no reason for egress at
@@ -201,20 +210,41 @@ receives only what its trust class requires, and ECS injects nothing else:
 | [`data-agents.json`](task-definitions/data-agents.json) | `OPENAI_API_KEY`, `TAVILY_API_KEY`, `ALPHAVANTAGE_API_KEY` |
 | [`code-sandbox.json`](task-definitions/code-sandbox.json) | `OPENAI_API_KEY` — and nothing else |
 
-The sandbox never receives the Tavily or Alpha Vantage keys. Not by policy, not by convention —
-they are simply absent from its task definition, which is the only mechanism by which a Fargate
-container obtains them.
+The sandbox never receives the Tavily or Alpha Vantage keys, and that is enforced twice. They are
+absent from its task definition — the only mechanism by which a Fargate container obtains them —
+and even if someone added them, the sandbox's execution role is not allowed to read them, so the
+task would fail to start. That second claim was tested on a live deployment: a sandbox task
+definition requesting the Tavily key stopped with `AccessDeniedException` before its container
+ran. The allowed secrets per trust class live in one place, `SECRET_MAP` in
+[`iam_policies.py`](iam_policies.py), and `deploy.py` refuses to register a task definition that
+asks for more.
 
-**The distinct identities.** Each task definition declares a different `taskRoleArn`
-(line 8 of each file). One role per task is the constraint the whole architecture is built
-around.
+**The distinct identities.** Each task definition declares a different `taskRoleArn` and a
+different `executionRoleArn` (lines 8–9 of each file). One identity per task is the constraint
+the whole architecture is built around.
+
+**The IAM ceiling.** [`iam_policies.py`](iam_policies.py) is the whole IAM design as pure
+functions: the trust policy, both permission boundaries (the task-role boundary allows only
+`sts:GetCallerIdentity`), and each execution role's policy. Secret ARNs end in `-??????`, not `*`,
+so `openai-api-key` cannot also match `openai-api-key-staging`. Run the tests — no AWS account
+needed:
+
+```bash
+pip install -r requirements-deploy.txt
+python -m pytest
+```
+
+Against a real deployment, `python deploy.py --verify-only` re-runs the read-only verification:
+it checks every role's boundary, trust policy and policies, then asks the IAM policy simulator
+about each allow and deny — including whether an `Allow *:*` policy would still be capped by
+the boundary — and exits non-zero on any mismatch.
 
 **The filesystem jail.** [`code-sandbox.json`](task-definitions/code-sandbox.json) sets
 `readonlyRootFilesystem: true` with a `tmpfs` at `/tmp` mounted `noexec,nosuid`.
 
 **The egress rules.** [`deploy.py`](deploy.py) revokes the default allow-all egress on the
-sandbox security group (`revoke_all_egress`, line 519, called at line 569) before adding back
-three narrow rules — and then re-reads the applied rules to verify they took effect (line 598).
+sandbox security group (`revoke_all_egress`, line 679, called at line 729) before adding back
+three narrow rules — and then re-reads the applied rules to verify they took effect (line 759).
 The third of those rules is the documented risk: HTTPS to `0.0.0.0/0`, needed only because the
 sandbox currently calls the LLM itself.
 
@@ -271,7 +301,8 @@ answers the question.
 Moving to Bedrock is a contained change with a real security dividend:
 
 1. Swap `ChatOpenAI` for `ChatBedrock` in the three services
-2. Replace the `OPENAI_API_KEY` secret with `bedrock:InvokeModel` on each task role
+2. Replace the `OPENAI_API_KEY` secret with `bedrock:InvokeModel` on each task role (and in the
+   task-role permission boundary, which today deliberately allows nothing)
 3. Add a Bedrock VPC interface endpoint
 
 Step 2 is the interesting one: it **deletes the known risk above.** With Bedrock, model access
@@ -309,8 +340,14 @@ Then stop the billing when you are done:
 python pause.py
 ```
 
-`deploy.py` is idempotent — it skips anything that already exists, so it is safe to re-run
-after a pause or a partial failure.
+`deploy.py` is idempotent — it skips infrastructure that already exists and brings IAM roles
+and boundaries back in line with the code, so it is safe to re-run after a pause or a partial
+failure. A re-run with nothing to change makes no IAM changes at all. To re-check the IAM
+isolation of a running deployment without changing anything:
+
+```bash
+python deploy.py --verify-only
+```
 
 ---
 
@@ -322,7 +359,10 @@ after a pause or a partial failure.
 | [`main.py`](main.py) | Task 1 — FastAPI + LangGraph supervisor, routes over HTTP |
 | [`data_agents.py`](data_agents.py) | Task 2 — web search and financial agents |
 | [`code_sandbox.py`](code_sandbox.py) | Task 3 — isolated Python execution |
-| [`deploy.py`](deploy.py) | Full AWS provisioning, idempotent |
+| [`deploy.py`](deploy.py) | Full AWS provisioning, idempotent; `--verify-only` for an IAM check |
+| [`iam_policies.py`](iam_policies.py) | The IAM design as pure functions — trust policies, boundaries, per-task secret map |
+| [`iam_verify.py`](iam_verify.py) | Read-only IAM verification (structural checks + IAM policy simulator) |
+| [`tests/`](tests/) | Unit tests for the IAM layer, run offline with `python -m pytest` |
 | [`pause.py`](pause.py) | Teardown of hourly-billed resources |
 | [`task-definitions/`](task-definitions/) | The three ECS task definitions — where identity is declared |
 | [`docs/`](docs/) | Architecture options, threat model, status, cost, ECS primer |
@@ -333,8 +373,9 @@ after a pause or a partial failure.
 
 Built and deployed. The infrastructure identity layer is running; the application guardrails
 layer ([docs/threat-model.md](docs/threat-model.md)) is designed and specified but not
-implemented. Two Phase-1 gaps remain open — permission boundaries and per-agent scoped role
-policies — alongside the sandbox egress risk described above.
+implemented. Phase 1 (identity foundation) is complete: one task role and one execution role
+per task, permission boundaries on all six, trust policies limited to this account's ECS tasks,
+and verification on every deploy. The sandbox egress risk described above remains open.
 
 [docs/implementation-status.md](docs/implementation-status.md) is the authoritative inventory
 and is kept honest deliberately.

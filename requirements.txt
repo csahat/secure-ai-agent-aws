@@ -4,6 +4,8 @@ langchain-openai==1.1.11
 langchain-community==0.4.1
 langchain-experimental==0.4.1
 langgraph==1.0.10
+# langgraph 1.0.10 accepts prebuilt <1.1.0, but prebuilt >=1.0.9 imports ExecutionInfo, which 1.0.10 lacks
+langgraph-prebuilt==1.0.8
 python-dotenv==1.2.2
 pydantic==2.12.5
 tavily-python==0.7.23

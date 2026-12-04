@@ -6,7 +6,7 @@
   "cpu": "512",
   "memory": "1024",
   "taskRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-data",
-  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ecsTaskExecutionRole",
+  "executionRoleArn": "arn:aws:iam::ACCOUNT_ID:role/ai-agent-data-exec",
   "containerDefinitions": [
     {
       "name": "data-agents",

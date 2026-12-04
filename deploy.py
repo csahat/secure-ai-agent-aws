@@ -6,6 +6,9 @@ Usage (works in cmd.exe, PowerShell, or any terminal):
     1. Copy deploy.env.example to deploy.env and fill in your values
     2. Run:  python deploy.py
 
+    Read-only IAM check of an existing deployment (no changes, no Docker):
+             python deploy.py --verify-only
+
 The script loads deploy.env automatically — no shell env var setup needed.
 
 Required fields in deploy.env (see deploy.env.example):
@@ -35,10 +38,14 @@ from dotenv import load_dotenv
 import boto3
 from botocore.exceptions import ClientError
 
+import iam_policies as pol
+import iam_verify
+
 # Load deploy.env from the same directory as this script (if it exists).
 # Values already set in the shell environment take precedence.
+# DEPLOY_SKIP_DOTENV=1 (set by the unit tests) skips it so tests never read real secrets.
 _env_file = Path(__file__).parent / "deploy.env"
-if _env_file.exists():
+if _env_file.exists() and os.environ.get("DEPLOY_SKIP_DOTENV") != "1":
     load_dotenv(_env_file, override=False)
     print(f"Loaded configuration from {_env_file}")
 
@@ -163,76 +170,195 @@ def create_secrets(sm):
 # Step 2 — IAM Roles
 # ─────────────────────────────────────────────────────────────────────────────
 
-TRUST_POLICY = json.dumps({
-    "Version": "2012-10-17",
-    "Statement": [{
-        "Effect": "Allow",
-        "Principal": {"Service": "ecs-tasks.amazonaws.com"},
-        "Action": "sts:AssumeRole",
-    }],
-})
+# Every IAM (and related) permission the deployer identity needs. Printed when
+# the IAM step hits AccessDenied, and documented in deploy.env.example.
+DEPLOYER_IAM_PERMISSIONS = [
+    "iam:GetRole", "iam:CreateRole", "iam:UpdateAssumeRolePolicy",
+    "iam:PutRolePermissionsBoundary",
+    "iam:ListRolePolicies", "iam:GetRolePolicy", "iam:PutRolePolicy", "iam:DeleteRolePolicy",
+    "iam:ListAttachedRolePolicies",
+    "iam:GetPolicy", "iam:GetPolicyVersion", "iam:ListPolicyVersions",
+    "iam:CreatePolicy", "iam:CreatePolicyVersion", "iam:DeletePolicyVersion",
+    "iam:SimulatePrincipalPolicy",
+    "iam:PassRole (on the six ai-agent-* roles)",
+    "iam:CreateServiceLinkedRole (ecs.amazonaws.com, first deploy only)",
+    "secretsmanager:DescribeSecret (verification)",
+]
 
-EXECUTION_ROLE_SECRET_POLICY = json.dumps({
-    "Version": "2012-10-17",
-    "Statement": [{
-        "Effect": "Allow",
-        "Action": "secretsmanager:GetSecretValue",
-        "Resource": [
-            f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:/ai-agents/openai-api-key*",
-            f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:/ai-agents/tavily-api-key*",
-            f"arn:aws:secretsmanager:{REGION}:{ACCOUNT_ID}:secret:/ai-agents/alphavantage-api-key*",
-        ],
-    }],
-})
+IAM_ROLE_PROPAGATION_SECONDS = 10
 
 
-def ensure_role(iam, role_name: str) -> str:
-    """Create IAM role if it doesn't exist. Returns role ARN."""
+def _error_code(e: ClientError) -> str:
+    return e.response.get("Error", {}).get("Code", "")
+
+
+def ensure_role(iam, role_name: str, trust_doc: dict, boundary_arn: str) -> tuple[str, bool]:
+    """Create the role, or bring an existing one into line. Returns (arn, created).
+
+    Existing roles are never skipped: their trust policy and permissions boundary
+    are updated whenever they differ from the target.
+    Unchanged roles get no write calls, so re-running is a no-op.
+    """
     try:
-        resp = iam.get_role(RoleName=role_name)
-        ok(f"IAM role {role_name} already exists — skipping")
-        return resp["Role"]["Arn"]
-    except iam.exceptions.NoSuchEntityException:
+        role = iam.get_role(RoleName=role_name)["Role"]
+    except ClientError as e:
+        if _error_code(e) != "NoSuchEntity":
+            raise
         resp = iam.create_role(
             RoleName=role_name,
-            AssumeRolePolicyDocument=TRUST_POLICY,
+            AssumeRolePolicyDocument=json.dumps(trust_doc),
+            PermissionsBoundary=boundary_arn,
+            Description="Managed by deploy.py (ai-agents)",
         )
-        ok(f"IAM role {role_name} created")
-        return resp["Role"]["Arn"]
+        ok(f"IAM role {role_name} created (boundary {boundary_arn.rsplit('/', 1)[-1]})")
+        return resp["Role"]["Arn"], True
+
+    if pol.policies_equal(role["AssumeRolePolicyDocument"], trust_doc):
+        ok(f"IAM role {role_name}: trust policy up to date")
+    else:
+        iam.update_assume_role_policy(RoleName=role_name, PolicyDocument=json.dumps(trust_doc))
+        ok(f"IAM role {role_name}: trust policy updated")
+
+    current_boundary = role.get("PermissionsBoundary", {}).get("PermissionsBoundaryArn")
+    if current_boundary == boundary_arn:
+        ok(f"IAM role {role_name}: permissions boundary up to date")
+    else:
+        iam.put_role_permissions_boundary(RoleName=role_name, PermissionsBoundary=boundary_arn)
+        ok(f"IAM role {role_name}: permissions boundary set to {boundary_arn.rsplit('/', 1)[-1]}")
+    return role["Arn"], False
+
+
+def ensure_inline_policy(iam, role_name: str, policy_name: str, document: dict):
+    """Put an inline policy on a role unless it already matches."""
+    try:
+        current = iam.get_role_policy(RoleName=role_name, PolicyName=policy_name)["PolicyDocument"]
+        if pol.policies_equal(current, document):
+            ok(f"IAM role {role_name}: inline policy {policy_name} up to date")
+            return
+    except ClientError as e:
+        if _error_code(e) != "NoSuchEntity":
+            raise
+    iam.put_role_policy(RoleName=role_name, PolicyName=policy_name, PolicyDocument=json.dumps(document))
+    ok(f"IAM role {role_name}: inline policy {policy_name} applied")
+
+
+def version_to_prune(versions: list[dict]) -> str | None:
+    """Pick the policy version to delete before adding a new one.
+
+    IAM allows at most 5 versions per managed policy. Returns the oldest
+    non-default version id when there are already 5, otherwise None.
+    """
+    if len(versions) < 5:
+        return None
+    candidates = [v for v in versions if not v["IsDefaultVersion"]]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda v: v["CreateDate"])["VersionId"]
+
+
+def ensure_managed_policy(iam, name: str, document: dict, account: str = None) -> str:
+    """Create a customer-managed policy, or make its default version match document.
+
+    Documents are compared after URL-decoding and parsing, so key order and
+    encoding never count as a change (no new version on a no-op run).
+    """
+    arn = pol.policy_arn(name, account or ACCOUNT_ID)
+    try:
+        policy = iam.get_policy(PolicyArn=arn)["Policy"]
+    except ClientError as e:
+        if _error_code(e) != "NoSuchEntity":
+            raise
+        iam.create_policy(
+            PolicyName=name,
+            PolicyDocument=json.dumps(document),
+            Description="Permissions boundary managed by deploy.py (ai-agents)",
+        )
+        ok(f"Managed policy {name} created")
+        return arn
+
+    current = iam.get_policy_version(PolicyArn=arn, VersionId=policy["DefaultVersionId"])
+    if pol.policies_equal(current["PolicyVersion"]["Document"], document):
+        ok(f"Managed policy {name} up to date ({policy['DefaultVersionId']})")
+        return arn
+
+    versions = iam.list_policy_versions(PolicyArn=arn)["Versions"]
+    prune = version_to_prune(versions)
+    if prune:
+        iam.delete_policy_version(PolicyArn=arn, VersionId=prune)
+        info(f"Managed policy {name}: deleted oldest non-default version {prune} (limit is 5)")
+    iam.create_policy_version(PolicyArn=arn, PolicyDocument=json.dumps(document), SetAsDefault=True)
+    ok(f"Managed policy {name} updated (new default version)")
+    return arn
 
 
 def create_iam_roles(iam) -> dict:
-    step("Step 2 — Creating IAM roles")
+    """Converge the two boundaries, three task roles and three execution roles.
 
-    # Execution role — used by ECS daemon itself to pull images and inject secrets
-    exec_arn = ensure_role(iam, "ecsTaskExecutionRole")
+    Task roles: restricted trust, task boundary, no policies (the services make
+    no AWS calls). Execution roles: restricted trust, exec boundary, one inline
+    'exec-access' policy built from the trust-class secret map.
+    Nothing is attached to the legacy ecsTaskExecutionRole any more.
+    """
+    step("Step 2 — Creating / converging IAM roles and permissions boundaries")
+
+    task_boundary_arn = ensure_managed_policy(iam, pol.TASK_BOUNDARY_NAME, pol.task_boundary(), ACCOUNT_ID)
+    exec_boundary_arn = ensure_managed_policy(
+        iam, pol.EXEC_BOUNDARY_NAME, pol.exec_boundary(ACCOUNT_ID, REGION), ACCOUNT_ID)
+
+    arns = {"task": {}, "exec": {}}
+    created_any = False
+
+    for task in pol.TASKS:
+        arn, created = ensure_role(
+            iam, pol.TASK_ROLES[task], pol.task_trust_policy(ACCOUNT_ID, REGION), task_boundary_arn)
+        arns["task"][task] = arn
+        created_any |= created
+
+    for task in pol.TASKS:
+        role = pol.EXEC_ROLES[task]
+        arn, created = ensure_role(
+            iam, role, pol.exec_trust_policy(ACCOUNT_ID, REGION), exec_boundary_arn)
+        ensure_inline_policy(iam, role, pol.EXEC_INLINE_POLICY, pol.exec_policy(task, ACCOUNT_ID, REGION))
+        arns["exec"][task] = arn
+        created_any |= created
+
+    if created_any:
+        info(f"Waiting {IAM_ROLE_PROPAGATION_SECONDS} seconds for new IAM roles to propagate...")
+        time.sleep(IAM_ROLE_PROPAGATION_SECONDS)
+    return arns
+
+
+def run_iam_step(fn, *args, **kwargs):
+    """Run an IAM step; on AccessDenied, explain what the deployer is missing and exit 1."""
     try:
-        iam.attach_role_policy(
-            RoleName="ecsTaskExecutionRole",
-            PolicyArn="arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy",
-        )
-    except iam.exceptions.EntityAlreadyExistsException:
-        pass
+        return fn(*args, **kwargs)
+    except ClientError as e:
+        if _error_code(e) not in ("AccessDenied", "AccessDeniedException"):
+            raise
+        print("\nERROR: AWS denied an IAM call made by deploy.py.")
+        print(f"  {e.response['Error'].get('Message', str(e))}")
+        print("\n  The credentials in deploy.env need these permissions:")
+        for perm in DEPLOYER_IAM_PERMISSIONS:
+            print(f"    - {perm}")
+        print("\n  Grant the missing permission, then re-run:  python deploy.py\n")
+        sys.exit(1)
 
-    # Inline policy to allow reading the three secrets
-    iam.put_role_policy(
-        RoleName="ecsTaskExecutionRole",
-        PolicyName="SecretsManagerRead",
-        PolicyDocument=EXECUTION_ROLE_SECRET_POLICY,
-    )
-    ok("ecsTaskExecutionRole secrets policy applied")
 
-    # Task roles — one per task, no AWS API access needed (they call external APIs)
-    orch_arn    = ensure_role(iam, "ai-agent-orchestrator")
-    data_arn    = ensure_role(iam, "ai-agent-data")
-    sandbox_arn = ensure_role(iam, "ai-agent-code-sandbox")
+def remove_legacy_exec_grant(iam):
+    """Delete only the SecretsManagerRead inline policy from ecsTaskExecutionRole.
 
-    return {
-        "execution":    exec_arn,
-        "orchestrator": orch_arn,
-        "data":         data_arn,
-        "sandbox":      sandbox_arn,
-    }
+    The role and its managed policies are left alone: the name is AWS's
+    conventional default and may be used by other workloads.
+    Run only after the services are stable on the new execution roles.
+    """
+    step("Step 12 — Removing the legacy secret grant from ecsTaskExecutionRole")
+    try:
+        iam.delete_role_policy(RoleName=pol.LEGACY_EXEC_ROLE, PolicyName=pol.LEGACY_SECRET_POLICY)
+        ok(f"Removed inline policy {pol.LEGACY_SECRET_POLICY} from {pol.LEGACY_EXEC_ROLE}")
+    except ClientError as e:
+        if _error_code(e) != "NoSuchEntity":
+            raise
+        ok(f"{pol.LEGACY_EXEC_ROLE} has no {pol.LEGACY_SECRET_POLICY} policy — nothing to remove")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -321,10 +447,10 @@ def build_and_push(ecr):
 # Step 5 — Register Task Definitions
 # ─────────────────────────────────────────────────────────────────────────────
 
-def register_task_definitions(ecs):
-    step("Step 5 — Registering ECS task definitions")
-
-    for path in TASK_DEF_FILES:
+def load_task_definitions(files=None) -> dict:
+    """Read task-definition files, fill in placeholders, keyed by trust class."""
+    tds = {}
+    for path in files or TASK_DEF_FILES:
         raw = Path(path).read_text()
         # Replace placeholders with real values
         raw = raw.replace("ACCOUNT_ID", ACCOUNT_ID).replace("REGION", REGION)
@@ -340,8 +466,42 @@ def register_task_definitions(ecs):
                 if e["name"] == "OPENAI_MODEL":
                     e["value"] = OPENAI_MODEL
 
+        task = pol.task_for_family(td.get("family", ""))
+        if task is None:
+            print(f"\nERROR: {path}: unknown task family {td.get('family')!r}.")
+            sys.exit(1)
+        tds[task] = td
+    return tds
+
+
+def precheck_task_definitions(tds: dict) -> list[str]:
+    """Deploy-time control: secrets must be allowed by the trust-class map, and
+    each trust class must use its own task and execution role. IAM enforces the
+    secret split independently (the execution role can't read other secrets)."""
+    errors = []
+    for task, td in tds.items():
+        for value_from in pol.check_task_definition_secrets(td, task):
+            errors.append(f"{td['family']} ({task}) requests a secret its trust class may not receive: {value_from}")
+    errors.extend(pol.check_distinct_roles(tds))
+    return errors
+
+
+def register_task_definitions(ecs, files=None):
+    step("Step 5 — Registering ECS task definitions")
+
+    tds = load_task_definitions(files)
+    errors = precheck_task_definitions(tds)
+    if errors:
+        print("\nERROR: Task definitions failed the pre-registration check. Nothing was registered.")
+        for err in errors:
+            print(f"  ✗ {err}")
+        print("\n  Allowed secrets per trust class are defined in iam_policies.SECRET_MAP.\n")
+        sys.exit(1)
+    ok("Task definitions passed the secret and role checks")
+
+    for td in tds.values():
         ecs.register_task_definition(**td)
-        ok(f"{td['family']} registered")
+        ok(f"{td['family']} registered (execution role {td['executionRoleArn'].rsplit('/', 1)[-1]})")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1160,7 +1320,40 @@ def wait_for_services(ecs):
 # Main
 # ─────────────────────────────────────────────────────────────────────────────
 
-def main():
+def verify_iam(iam, sm) -> bool:
+    step("Verifying IAM isolation (read-only)")
+    return run_iam_step(iam_verify.run_verification, iam, sm, ACCOUNT_ID, REGION)
+
+
+def parse_args(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description="Deploy the AI agent stack (Option B) to AWS.")
+    parser.add_argument(
+        "--verify-only", action="store_true",
+        help="Only run the read-only IAM verification against the deployed account. "
+             "Makes no changes, skips Docker and doesn't need the API keys.",
+    )
+    return parser.parse_args(argv)
+
+
+def verify_only(clients) -> int:
+    if not ACCOUNT_ID:
+        print("ERROR: AWS_ACCOUNT_ID is not set (deploy.env).")
+        return 1
+    print(f"\n{'='*60}")
+    print(f"  AI Agent Option B — IAM verification only (no changes)")
+    print(f"  Account: {ACCOUNT_ID}   Region: {REGION}")
+    print(f"{'='*60}")
+    passed = verify_iam(clients["iam"], clients["sm"])
+    print("\n  IAM verification passed." if passed else "\n  IAM verification FAILED.")
+    return 0 if passed else 1
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.verify_only:
+        sys.exit(verify_only(get_clients()))
+
     validate_env()
 
     print(f"\n{'='*60}")
@@ -1171,7 +1364,7 @@ def main():
     clients = get_clients()
 
     create_secrets(clients["sm"])
-    role_arns = create_iam_roles(clients["iam"])
+    role_arns = run_iam_step(create_iam_roles, clients["iam"])
     create_log_groups(clients["logs"])
     build_and_push(clients["ecr"])
     register_task_definitions(clients["ecs"])
@@ -1186,6 +1379,10 @@ def main():
     )
     create_services(clients["ecs"], net["priv_subnets"], sgs, tg_arn)
     wait_for_services(clients["ecs"])
+    # Only after services are stable on the new execution roles, so rolling back
+    # to an older task-definition revision keeps working until this point.
+    run_iam_step(remove_legacy_exec_grant, clients["iam"])
+    verified = verify_iam(clients["iam"], clients["sm"])
 
     proto = "https" if CERT_ARN else "http"
     print(f"\n{'='*60}")
@@ -1198,7 +1395,14 @@ def main():
     print(f"    curl -X POST {proto}://{alb_dns}/query \\")
     print(f'      -H "Content-Type: application/json" \\')
     print(f'      -d \'{{"query": "What is the stock price of NVDA?", "thread_id": "1"}}\'')
+    print(f"")
+    print(f"  Re-check IAM isolation at any time:")
+    print(f"    python deploy.py --verify-only")
     print(f"{'='*60}\n")
+
+    if not verified:
+        print("ERROR: Deployment finished but IAM verification FAILED (see FAIL lines above).\n")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
